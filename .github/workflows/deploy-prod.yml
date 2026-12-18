@@ -133,8 +133,37 @@ jobs:
             exit 1
           fi
 
-          echo "DEPLOY_IMAGE=${image%:*}@${digest}" >> "$GITHUB_ENV"
+          deploy_image="${image%:*}@${digest}"
+          manifest="$(docker buildx imagetools inspect --raw "$deploy_image")"
+
+          # Cloud Run resolves an image index to its linux/amd64 image manifest.
+          case "$(jq -r '.mediaType // empty' <<< "$manifest")" in
+            application/vnd.oci.image.index.v1+json|application/vnd.docker.distribution.manifest.list.v2+json)
+              runtime_digest="$(jq -r '
+                [.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")
+                  | select(.mediaType == "application/vnd.oci.image.manifest.v1+json" or
+                           .mediaType == "application/vnd.docker.distribution.manifest.v2+json")
+                  | select(.annotations["vnd.docker.reference.type"] != "attestation-manifest")
+                  | .digest]
+                | if length == 1 then .[0] else empty end
+              ' <<< "$manifest")"
+              ;;
+            application/vnd.oci.image.manifest.v1+json|application/vnd.docker.distribution.manifest.v2+json)
+              runtime_digest="$digest"
+              ;;
+            *)
+              echo "Unsupported image manifest type for $deploy_image" >&2
+              exit 1
+              ;;
+          esac
+          if [[ ! "$runtime_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Could not resolve a unique linux/amd64 image digest for $deploy_image" >&2
+            exit 1
+          fi
+
+          echo "DEPLOY_IMAGE=${deploy_image}" >> "$GITHUB_ENV"
           echo "DEPLOY_DIGEST=${digest}" >> "$GITHUB_ENV"
+          echo "DEPLOY_RUNTIME_DIGEST=${runtime_digest}" >> "$GITHUB_ENV"
 
       - name: Deploy candidate and promote
         shell: bash
@@ -197,9 +226,15 @@ jobs:
           )"
           ready="$(jq -r '[.status.conditions[] | select(.type == "Ready")][0].status // empty' <<< "$revision_json")"
           actual_image="$(jq -r '.status.imageDigest // empty' <<< "$revision_json")"
-          if [[ "$ready" != "True" ||
-                ( "$actual_image" != "$DEPLOY_DIGEST" && "$actual_image" != *@"$DEPLOY_DIGEST" ) ]]; then
-            echo "Candidate revision did not become ready with the approved image digest." >&2
+          if [[ "$ready" != "True" ]]; then
+            echo "Candidate revision did not become ready: Ready=${ready:-missing}" >&2
+            exit 1
+          fi
+          if [[ "$actual_image" != "$DEPLOY_RUNTIME_DIGEST" && "$actual_image" != *@"$DEPLOY_RUNTIME_DIGEST" ]]; then
+            echo "Candidate revision image digest differs from the approved runtime image." >&2
+            echo "Published digest: $DEPLOY_DIGEST" >&2
+            echo "Expected runtime digest: $DEPLOY_RUNTIME_DIGEST" >&2
+            echo "Actual image: ${actual_image:-missing}" >&2
             exit 1
           fi
 
